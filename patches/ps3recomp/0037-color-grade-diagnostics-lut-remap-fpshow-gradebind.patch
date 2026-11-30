@@ -1,0 +1,75 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index d24aea5..6649883 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2836,6 +2836,18 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, const u8* uco
+                             fp_addr, sh, 10);
+                 }
+             } }
++          else {   /* single-target programs return through "_o" */
++            char* o = strstr(hlsl, "float4 _o = h[0];");
++            if (o) {
++                char rep[256];
++                snprintf(rep, sizeof rep, "float4 _o = float4((%s).xyz, 1.0);", sh);
++                size_t oldlen = strlen("float4 _o = h[0];"), newlen = strlen(rep), tail = strlen(o + oldlen) + 1;
++                if ((size_t)(o - hlsl) + newlen + tail < sizeof(hlsl)) {
++                    memmove(o + newlen, o + oldlen, tail);
++                    memcpy(o, rep, newlen);
++                    fprintf(stderr, "[FPSHOW] fp=0x%X _o replaced with %s%c", fp_addr, sh, 10);
++                }
++            } }
+       } }
+     /* Retarget the samplers the guest bound as CUBE textures. The decompiler
+      * always emits 2D samplers; a cube is sampled with a 3-component direction
+@@ -3112,6 +3124,14 @@ static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
+       if (fixed == 1) return 0u | (1u<<3) | (2u<<6) | (3u<<9) | (1u<<12);
+       if (fixed == 2) return 1u | (2u<<3) | (3u<<6) | (0u<<9) | (1u<<12);
+       if (fixed == 3) return 2u | (1u<<3) | (0u<<6) | (3u<<9) | (1u<<12); }
++    /* LUT_REMAP_ALT=a,b,c (diagnostic): for the one non-default crossbar 0xAA93
++     * the three colour lanes read resource components a,b,c (0..3 = R,G,B,A of
++     * the host resource), alpha forced to one. */
++    { static int alt = -2; static int ca, cb, cc;
++      if (alt == -2) { const char* e = getenv("LUT_REMAP_ALT"); alt = 0;
++          if (e && sscanf(e, "%d,%d,%d", &ca, &cb, &cc) == 3) alt = 1; }
++      if (alt && (c1 & 0xFFFFu) == 0xAA93u)
++          return (u32)ca | ((u32)cb << 3) | ((u32)cc << 6) | (5u << 9) | (1u << 12); }
+     /* D3D12 mapping: destR | destG<<3 | destB<<6 | destA<<9 | valid bit */
+     { static int _rd = -1; if (_rd < 0) _rd = getenv("REMAPDBG") ? 1 : 0;
+       if (_rd) { static u32 seen[32]; static int ns=0;
+@@ -5426,6 +5446,36 @@ static void render_frame(void)
+         /* Fill this draw's t0-t15 SRV window (DRAW_SRV_BASE + d*DRAW_SRV_STRIDE): each unit
+          * resolves to an offscreen RT (sampled directly), an uploaded guest
+          * texture, or a null SRV. */
++        /* GRADE_BIND_DBG=1: how every unit of the colour-grade draw (the one that
++         * samples the 32x32 lookup at unit 7) is resolved. */
++        { static int gb = -1; static int gn = 0;
++          if (gb < 0) gb = getenv("GRADE_BIND_DBG") ? 1 : 0;
++          if (gb && dr->tex[7].set && dr->tex[7].w == 32 && dr->tex[7].h == 32 && dr->tex[7].off) {
++              extern uint8_t* vm_base;
++              static u32 last_cs = 0; static int nver = 0;
++              u32 cs = 2166136261u;
++              for (u32 _i = 0; _i < 4096u; _i++) { cs ^= vm_base[dr->tex[7].off + _i]; cs *= 16777619u; }
++              if (cs != last_cs && nver < 40) {
++                  last_cs = cs; nver++;
++                  const u8* b = vm_base + dr->tex[7].off;
++                  fprintf(stderr, "[GRADELUT] ver=%d frame=%llu off=0x%08X cs=%08X first=%02X%02X%02X%02X %02X%02X%02X%02X mid=%02X%02X%02X%02X%c",
++                          nver, (unsigned long long)s_d3d.frame_count, dr->tex[7].off, cs,
++                          b[0],b[1],b[2],b[3], b[4],b[5],b[6],b[7], b[2048],b[2049],b[2050],b[2051], 10);
++              }
++          }
++          if (gb && gn < 6 && dr->tex[7].set && dr->tex[7].w == 32 && dr->tex[7].h == 32) {
++              gn++;
++              fprintf(stderr, "[GRADEBIND] fp=0x%X vp=%ux%u frame=%llu%c", dr->fp_addr, dr->vp_w, dr->vp_h,
++                      (unsigned long long)s_d3d.frame_count, 10);
++              for (int _k = 0; _k < 9; _k++) {
++                  if (!dr->tex[_k].set) continue;
++                  int r1 = off_rt_find_view(dr->tex[_k].raw, dr->tex[_k].w, dr->tex[_k].h, 0);
++                  int r2 = off_rt_find(dr->tex[_k].raw);
++                  int dsx = off_ds_find(dr->tex[_k].raw);
++                  fprintf(stderr, "[GRADEBIND]   u%d raw=0x%08X %ux%u fmt=0x%02X rt_view=%d rt=%d ds=%d%c",
++                          _k, dr->tex[_k].raw, dr->tex[_k].w, dr->tex[_k].h, dr->tex[_k].fmt, r1, r2, dsx, 10);
++              }
++          } }
+         double _sv0 = perf_on() ? perf_now() : 0.0;
+         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
+             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
