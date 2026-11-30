@@ -121,3 +121,13 @@ Tempo de SRV por janela: 0,10-0,12 s ligado vs 0,11-0,14 s desligado (~0,01 s de
 p50 de quadro 81,9-82,8 ms vs 81,6-82,4 ms. CPU total 696-716 s vs 691-721 s. Sem ganho reproduzível.
 Conclusão: o custo de SRV está nas escritas não nulas (recurso real), não nas nulas.
 Padrão: DESLIGADO (SRV_NULL_CACHE=1 liga). Nada publicado.
+
+## Patch 0035 (como foi gerado e o que foi verificado)
+Base reconstruída: ps3recomp `de4f0903` (v0.19.0, 2026-11-06) com os patches 0001-0034 aplicados em ordem (`git apply --ignore-whitespace`; não existe 0021 e o patch 0026 duplicado foi removido da série). O 0035 foi gerado sobre essa base e passa em `git apply --check`; os quatro arquivos C alterados (`cellGcmSys.c`, `rsx_commands.c`, `rsx_d3d12_backend.c`, `spu_channels.c`) compilam com `clang-cl -fsyntax-only` (AVX2). **Não foi feita uma build completa nem uma corrida de jogo sobre a árvore reconstruída**; as medições abaixo foram feitas na árvore local de desenvolvimento, cujo código nessas áreas é o mesmo.
+
+Conteúdo:
+- `spu_channels.c`: espera bloqueante no GETLLAR repetido sobre uma linha inalterada (`SPU_LLAR_BLOCK`, padrão ligado, `SPU_LLAR_BLOCK_AFTER=3000`); medido em pares alternados: +10% de FPS e um núcleo a menos.
+- `cellGcmSys.c`: `GCM_PARK_GRACE_MS` 50 -> 3000 (o jogo congelava perto do flip 1280) e a releitura do VRAM para a memória do guest antes de blits 1:1 (`BLIT_READBACK`).
+- `rsx_commands.*` e `rsx_d3d12_backend.c`: máscara de cor por alvo MRT (`COLOR_MASK_MRT`, 0x0370), redirecionamento do buffer de exibição escrito com máscara parcial para um alvo fora de tela (`DISPLAY_PARTIAL_OFFSCREEN`), a leitura de volta de profundidade/normais, e diagnósticos desligados por padrão (`DRAW_LIMIT_IF`, `DRAW_LIMIT_SCHED`, `DRAW_SKIP_FPLOW`, `FPK_LOW`).
+Fora do patch, de propósito: cache de SRV nulo, contadores de busca, `SPURS_API_KICK`, `SPURS_PM_IDEAL`, `SPURS_EVT_TRACE` e `SPURS_FORCE_MAXCONT` (sem ganho comprovado ou não separáveis da árvore local).
+Limites: a cena ainda perde o canal azul na composição final, o tutorial segue escuro e ~12 fps no bar / ~9,5 no tutorial; 30 fps não foi atingido.

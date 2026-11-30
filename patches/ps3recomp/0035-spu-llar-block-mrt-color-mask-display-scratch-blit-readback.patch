@@ -1,0 +1,467 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index afdef35b..e6473ffc 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1120,7 +1120,7 @@ static unsigned long long park_since;
+  * loading its menu, has taken more than 50 ms between the two stores, and
+  * following `put` dropped the commands in between, a fence with them, so
+  * the boot stopped. The RSX itself would just wait. */
+-#define GCM_PARK_GRACE_MS 50ull
++#define GCM_PARK_GRACE_MS 3000ull
+ static unsigned long long gcm_park_grace_ms(void)
+ {
+     static long long ms = -1;
+@@ -1352,6 +1352,20 @@ static void nv3089_blit(void)
+                      s_nv309e.active, 10);
+           }
+       } }
++    /* A 1:1 copy out of local memory (VRAM): when the source is a surface the
++     * D3D12 backend drew on the GPU, bring that rectangle back into guest memory
++     * first so this copy moves real pixels (inFAMOUS copies its depth and normal
++     * surfaces to main memory for the SPU lighting job). */
++    if ((s_nv3089.fmt & 0xFF) == 3 && s_nv3089.src_dma != 0xFEED0001u &&
++        s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u) {
++        extern int rsx_d3d12_sync_blit_source(u32 src_off, u32 pitch, u32 w, u32 h, u8* guest_dst);
++        extern u8* vm_base;
++        const u32 su0 = (s_nv3089.in_uv & 0xFFFF) >> 4, sv0 = (s_nv3089.in_uv >> 16) >> 4;
++        const u32 soff = s_nv3089.in_off + sv0 * in_pitch + su0 * 4u;
++        const u32 sea = cellGcmResolveLocated(1, soff);
++        if (sea && (u64)sea + (u64)out_h * in_pitch <= (ppu_vm_size ? ppu_vm_size : VM_TOTAL_SIZE))
++            rsx_d3d12_sync_blit_source(soff, in_pitch, out_w, out_h, vm_base + sea);
++    }
+     /* A copy out of a surface the live renderer drew exists only on the GPU;
+      * mirror 1:1 blits there too (the guest-memory copy below still runs). */
+     if (s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 6b9858f9..946cb48e 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -619,6 +619,13 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         return 0;
+     }
+ 
++    if (method == 0x0370u) {   /* NV4097_SET_COLOR_MASK_MRT */
++        state->color_mask_mrt = data & 0xFFF0u;
++        state->color_mask_mrt_set = 1;
++        state->color_mask_dirty = 1;
++        return 0;
++    }
++
+     /* Color mask */
+     if (method == NV4097_SET_COLOR_MASK) {
+         state->color_mask = data;
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index a0c28aa8..d6cb263d 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -307,6 +307,10 @@ typedef struct rsx_state {
+     /* Color mask — bits: [0] B, [8] G, [16] R, [24] A */
+     u32 color_mask;
+     int color_mask_dirty;
++    /* COLOR_MASK_MRT (0x0370): nibble per target 1..3 at [4i..4i+3] = A,R,G,B.
++     * Only honoured once the guest has written it (color_mask_mrt_set). */
++    u32 color_mask_mrt;
++    int color_mask_mrt_set;
+ 
+     /* Alpha test */
+     int alpha_test_enable;
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 1cfded52..d24aea51 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -1789,10 +1789,10 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
+                         r->cc[0], r->cc[1], r->cc[2], r->cc[3]);
+             else {
+                 fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
+-                            "n=%u cmask=%X blend=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X\n",
++                            "n=%u cmask=%X blend=%d bk=0x%X zs=0x%llX t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X\n",
+                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
+                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
+-                        r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend, r->blend_key,
++                        r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend, r->blend_key, (unsigned long long)r->zs_key,
+                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw);
+                 for (int u = 0; u < 4; u++)
+                     if (r->tex[u].set)
+@@ -2560,6 +2560,27 @@ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
+     return mask;
+ }
+ 
++/* Per-target colour write masks of an MRT set. D3D12 has one write mask per
++ * render target and the guest sets targets 1..3 through COLOR_MASK_MRT; using
++ * target 0's mask for all of them overwrote channels the guest had masked off.
++ * Bits 4..15 hold targets 1..3 in D3D order (R=1 G=2 B=4 A=8), bit 16 says the
++ * guest wrote the register at all (otherwise target 0's mask applies). */
++static u32 rsx_cmask_mrt_bits(const rsx_state* st)
++{
++    if (!st || !st->color_mask_mrt_set) return 0;
++    u32 out = 1u << 16;
++    for (u32 r = 1; r <= 3; r++) {
++        const u32 nib = (st->color_mask_mrt >> (r * 4u)) & 0xFu;
++        u32 m = 0;
++        if (nib & 1u) m |= 8u;   /* A */
++        if (nib & 2u) m |= 1u;   /* R */
++        if (nib & 4u) m |= 2u;   /* G */
++        if (nib & 8u) m |= 4u;   /* B */
++        out |= m << (r * 4u);
++    }
++    return out;
++}
++
+ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, const u8* ucode, u32 ucode_bytes, u32 off, u32 blend, int nrt,
+                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
+                                           u32 cube_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs, u32 alpha_func)
+@@ -2985,8 +3006,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, const u8* uco
+      * which is indistinguishable from "the draw never happened". */
+     { static int _cf = -1; if (_cf < 0) _cf = getenv("CMASK_FORCE") ? 1 : 0;
+       if (_cf) cmask = 0xF; }
+-    for (int _r = 0; _r < nrt; _r++)
+-        pd.BlendState.RenderTarget[_r].RenderTargetWriteMask = (UINT8)(cmask & 0xF);
++    for (int _r = 0; _r < nrt; _r++) {
++        UINT8 _wm = (UINT8)(cmask & 0xF);
++        if (_r > 0 && _r <= 3 && (cmask & (1u << 16))) _wm = (UINT8)((cmask >> (_r * 4u)) & 0xF);
++        pd.BlendState.RenderTarget[_r].RenderTargetWriteMask = _wm;
++    }
+     pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+     /* Guest depth/stencil state (rsx_zs_key). This was a fixed LESS_EQUAL
+      * depth test with writes and no stencil, whatever the title set: God of
+@@ -3852,6 +3876,14 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+              * A program whose only output is fp_k[0].xxxx renders black if
+              * those constants never arrive, which looks identical from the
+              * outside to geometry that never rasterised. */
++            /* FPK_LOW=<hex>: log the constants of every program whose address ends in
++             * these 16 bits (fragment programs sit in a ring, so the high half moves). */
++            { static int fl = -2; static u32 flv = 0; static int fln = 0;
++              if (fl == -2) { const char* e = getenv("FPK_LOW"); fl = e ? 1 : 0; flv = e ? (u32)strtoul(e, NULL, 16) : 0; }
++              if (fl == 1 && (dr->fp_addr & 0xFFFFu) == flv && fln < 6) { fln++;
++                  fprintf(stderr, "[FPKLOW] fp=0x%08X k0=(%g %g %g %g) k1=(%g %g %g %g) size=%u%c",
++                          dr->fp_addr, ts[20], ts[21], ts[22], ts[23], ts[24], ts[25], ts[26], ts[27],
++                          (unsigned)dr->fp_ucode_size, 10); } }
+             { static int fk = -1; if (fk < 0) fk = getenv("FPK_DBG") ? 1 : 0;
+               static int n = 0;
+               if (fk && n < 12 && dr->fp_addr != 0x00EC2B02u) { n++;
+@@ -4019,7 +4051,29 @@ static u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
+                 st->surface_format, st->color_target, st->surface_color_offset[0], st->surface_color_offset[1],
+                 st->surface_zeta_offset, st->surface_clip_w, st->surface_clip_h,
+                 cellGcmOffsetIsDisplay(raw), cellGcmOffsetIsDisplay(raw) ? 0 : raw); } } }
+-    if (cellGcmOffsetIsDisplay(raw)) return 0;
++    /* A display buffer that is written with a PARTIAL colour mask (not all of
++     * R, G and B) is scratch memory, not the presented image: inFAMOUS
++     * renders its screen-space shadow/AO mask into the G channel of the
++     * display buffer that is NOT being scanned out, and the light passes read
++     * it back as a texture (t2/t3 = that display offset). Sending those draws
++     * to the swapchain both overwrote the green channel of the presented
++     * frame (the yellow/green cast) and left the offscreen surface the lights
++     * sample empty (no light on the environment). Keep them in an offscreen
++     * target keyed by the display offset instead. DISPLAY_PARTIAL_OFFSCREEN=0
++     * restores the old behaviour. */
++    int disp_scratch = 0;
++    if (cellGcmOffsetIsDisplay(raw)) {
++        static int _dp = -1; if (_dp < 0) { const char* e = getenv("DISPLAY_PARTIAL_OFFSCREEN"); _dp = e ? atoi(e) : 1; }
++        const u32 cm = st->color_mask;
++        const int rgb_all = (cm & 0x00010000u) && (cm & 0x00000100u) && (cm & 0x00000001u);
++        if (_dp && st->color_target < 0x13 && !rgb_all) {
++            disp_scratch = 1;
++            static int _dn = 0; if (PS3_LOG_FIRST(_dn, 4))
++                fprintf(stderr, "[DISPSCRATCH] display buffer 0x%X drawn with partial colour mask 0x%08X -> offscreen%c",
++                        raw, cm, 10);
++        }
++    }
++    if (cellGcmOffsetIsDisplay(raw) && !disp_scratch) return 0;
+     /* RT_DISPLAY_BY_SIZE=1: also treat a single-target surface whose clip
+      * exactly matches the display resolution as the backbuffer.
+      *
+@@ -5113,10 +5167,46 @@ static void render_frame(void)
+     { static int lim = -1;
+       if (lim < 0) { const char* e = getenv("DRAW_LIMIT"); lim = e ? atoi(e) : 0; }
+       if (lim > 0 && s_d3d.draw_count > (u32)lim) s_d3d.draw_count = (u32)lim; }
++    /* DRAW_LIMIT_IF=<count>:<limit>: keep only the first <limit> ops of frames that
++     * have exactly <count> ops (so a loading screen or another scene is left alone). */
++    { static int ic = -2, il = 0;
++      if (ic == -2) { const char* e = getenv("DRAW_LIMIT_IF"); ic = -1;
++          if (e) { int a = 0, b = 0; if (sscanf(e, "%d:%d", &a, &b) == 2) { ic = a; il = b; } } }
++      if (ic >= 0 && s_d3d.draw_count == (u32)ic && il > 0 && (u32)il < s_d3d.draw_count) s_d3d.draw_count = (u32)il; }
++    /* DRAW_LIMIT_SCHED=<frame0>:<step>[:<maxdraws>]: from frame0, the k-th frame
++     * with at most maxdraws ops keeps only its first (k+1)*step ops. With
++     * RSX_CAP=<frame0>:<2n>:1 one run yields the render-target state after op
++     * step-1, 2*step-1, ... of the post-process frame. Diagnostic. */
++    { static int s0 = -2, sstep = 0, sstr = 100;
++      if (s0 == -2) { const char* e = getenv("DRAW_LIMIT_SCHED"); s0 = -1;
++          if (e) { int a = 0, b = 0, c = 100; if (sscanf(e, "%d:%d:%d", &a, &b, &c) >= 2 && b > 0 && c > 0) { s0 = a; sstep = b; sstr = c; } } }
++      /* The third field is the largest draw count of a frame that is limited
++       * (default 100): post-process frames are the short ones, and the G-buffer
++       * frame must stay whole. */
++      static u32 applied = 0;
++      if (s0 >= 0 && (int)s_d3d.frame_count >= s0 && s_d3d.draw_count <= (u32)sstr) {
++          u32 want = (applied + 1) * (u32)sstep;
++          applied++;
++          if (s_d3d.draw_count > want) s_d3d.draw_count = want;
++      } }
+     /* DRAW_SKIP_IDX=<n>: drop the n-th (0-based) recorded op of every frame. Diagnostic: bisects a draw that removes the device. */
+     { static int sk = -2; if (sk == -2) { const char* e = getenv("DRAW_SKIP_IDX"); sk = e ? atoi(e) : -1; }
+       if (sk >= 0 && s_d3d.draw_count > (u32)sk) { for (u32 _i = (u32)sk; _i + 1 < s_d3d.draw_count; _i++) s_d3d.draws[_i] = s_d3d.draws[_i + 1]; s_d3d.draw_count--; } }
+ 
++    /* DRAW_SKIP_FPLOW=<hex>: drop every draw whose fragment program address ends
++     * in these 16 bits (the ring moves the high half). Diagnostic. */
++    { static int sf = -2; static u32 sfv = 0;
++      if (sf == -2) { const char* e = getenv("DRAW_SKIP_FPLOW"); sf = e ? 1 : 0; sfv = e ? (u32)strtoul(e, NULL, 16) : 0; }
++      if (sf == 1) {
++        u32 keep = 0;
++        for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
++            if (!s_d3d.draws[_d].is_clear && s_d3d.draws[_d].is_vp && (s_d3d.draws[_d].fp_addr & 0xFFFFu) == sfv) continue;
++            if (keep != _d) s_d3d.draws[keep] = s_d3d.draws[_d];
++            keep++;
++        }
++        s_d3d.draw_count = keep;
++      } }
++
+     /* DRAW_SKIP_TEX=<hex raw offset>: drop every op binding that texture on
+      * unit 0. The ducks sit behind the water's slab geometry, so removing the
+      * occluder is the way to see whether the duck itself renders. Diagnostic. */
+@@ -7785,6 +7875,8 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                               | ((_cm & 0x00000100) ? 2u : 0u)   /* G */
+                               | ((_cm & 0x00000001) ? 4u : 0u)   /* B */
+                               | ((_cm & 0x01000000) ? 8u : 0u);  /* A */
++
++                              dr->cmask |= rsx_cmask_mrt_bits(s_d3d.current_rsx_state);
+                 }
+                 dr->alpha_ctl = 0;
+                 if (s_d3d.current_rsx_state)
+@@ -7917,6 +8009,8 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+                           | ((_cm & 0x00000100) ? 2u : 0u)   /* G */
+                           | ((_cm & 0x00000001) ? 4u : 0u)   /* B */
+                           | ((_cm & 0x01000000) ? 8u : 0u);  /* A */
++
++                          dr->cmask |= rsx_cmask_mrt_bits(s_d3d.current_rsx_state);
+             }
+             dr->alpha_ctl = 0;
+             if (s_d3d.current_rsx_state)
+@@ -8114,6 +8208,8 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+                       | ((_cm & 0x00000100) ? 2u : 0u)   /* G */
+                       | ((_cm & 0x00000001) ? 4u : 0u)   /* B */
+                       | ((_cm & 0x01000000) ? 8u : 0u);  /* A */
++
++                      dr->cmask |= rsx_cmask_mrt_bits(s_d3d.current_rsx_state);
+         }
+         dr->alpha_ctl = 0;
+         if (s_d3d.current_rsx_state)
+@@ -8534,6 +8630,118 @@ int rsx_d3d12_backend_pump_messages(void)
+     return s_d3d.window_closed ? -1 : 0;
+ }
+ 
++/* GPU -> guest memory for RSX 2D blits whose SOURCE is a surface the host GPU
++ * drew. The title copies its depth and normal surfaces (1280x720, in two
++ * slices) to main memory every frame for its SPU lighting job; the D3D12
++ * backend renders into GPU targets only, so the guest memory behind them is
++ * zero and the SPU job lit nothing. Called from the FIFO thread (the same one
++ * that records and executes draws) right before the blit copies guest memory:
++ * run the draws recorded so far, then read the matching target back as
++ * A8R8G8B8 (depth: the Z24S8 word, through the depth colour copy, whose
++ * channels are laid out so the same RGBA -> ARGB reorder gives the word).
++ * Returns 1 when the rectangle was written. BLIT_READBACK=0 disables it. */
++static ID3D12Resource* s_blit_rb = NULL;
++static u64 s_blit_rb_size = 0;
++
++static int blit_find_surface(u32 src_off, u32 pitch, int* ds_out, int* rt_out, u32* x0, u32* y0)
++{
++    *ds_out = -1; *rt_out = -1;
++    for (int i = 0; i < MAX_OFF_DS; i++) {
++        OffDS* z = &s_d3d.off_ds[i];
++        if (!z->res || !z->w || z->w * 4u != pitch || src_off < z->off) continue;
++        const u32 d = src_off - z->off;
++        if (d >= z->h * pitch || (d % pitch) % 4u) continue;
++        *ds_out = i; *x0 = (d % pitch) / 4u; *y0 = d / pitch;
++        return 1;
++    }
++    for (int i = 0; i < MAX_OFF_RTS; i++) {
++        OffRT* r = &s_d3d.off_rt[i];
++        if (!r->res || r->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM || !r->w || r->w * 4u != pitch || src_off < r->off) continue;
++        const u32 d = src_off - r->off;
++        if (d >= r->h * pitch || (d % pitch) % 4u) continue;
++        *rt_out = i; *x0 = (d % pitch) / 4u; *y0 = d / pitch;
++        return 1;
++    }
++    return 0;
++}
++
++int rsx_d3d12_sync_blit_source(u32 src_off, u32 pitch, u32 w, u32 h, u8* guest_dst)
++{
++    static int en = -1;
++    if (en < 0) { const char* e = getenv("BLIT_READBACK"); en = e ? atoi(e) : 1; }
++    if (!en || !s_d3d.initialized || !guest_dst || !w || !h || !pitch) return 0;
++    int ds = -1, rt = -1; u32 x0 = 0, y0 = 0;
++    if (!blit_find_surface(src_off, pitch, &ds, &rt, &x0, &y0)) return 0;
++    /* Run what has been recorded, without presenting a half-built frame. */
++    static int flush_en = -1;
++    if (flush_en < 0) { const char* e = getenv("BLIT_FLUSH"); flush_en = e ? atoi(e) : 0; }   /* default off: running the batch mid-frame hung the GPU (device removed) ~470 s in, after the logo */
++    if (flush_en && s_d3d.draw_count > 0) {
++        s_present_this_frame = 0;
++        render_frame();
++        s_present_this_frame = 1;
++        if (!blit_find_surface(src_off, pitch, &ds, &rt, &x0, &y0)) return 0;
++    }
++    if (ds >= 0) {
++        OffDS* z = &s_d3d.off_ds[ds];
++        const u32 base = z->off, zw = z->w, zh = z->h;
++        rt = off_rt_find_view(base, zw, zh, DXGI_FORMAT_R8G8B8A8_UNORM);
++        if (rt < 0) rt = off_rt_get(base, zw, zh, 0x08u);
++        if (rt < 0 || !dsconv_init()) return 0;
++    }
++    if (rt < 0 || y0 + h > s_d3d.off_rt[rt].h || x0 + w > s_d3d.off_rt[rt].w) return 0;
++
++    const u32 rowp = (w * 4u + 255u) & ~255u;
++    const u64 need = (u64)rowp * h;
++    if (!s_blit_rb || s_blit_rb_size < need) {
++        if (s_blit_rb) { s_blit_rb->lpVtbl->Release(s_blit_rb); s_blit_rb = NULL; }
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++        D3D12_RESOURCE_DESC rd = {0};
++        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++        rd.Width = need; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
++        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
++                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
++                &IID_ID3D12Resource, (void**)&s_blit_rb)) || !s_blit_rb) { s_blit_rb = NULL; return 0; }
++        s_blit_rb_size = need;
++    }
++
++    const u32 fi = s_d3d.frame_index;
++    wait_for_gpu();
++    s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
++    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
++    if (ds >= 0) ds_convert(ds, rt);
++    off_rt_transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
++    dst.pResource = s_blit_rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    dst.PlacedFootprint.Footprint.Width = w; dst.PlacedFootprint.Footprint.Height = h;
++    dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = rowp;
++    src.pResource = s_d3d.off_rt[rt].res; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    D3D12_BOX box = { x0, y0, 0, x0 + w, y0 + h, 1 };
++    s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, &box);
++    off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
++    ID3D12CommandList* cl[] = { (ID3D12CommandList*)s_d3d.cmd_list };
++    s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cl);
++    wait_for_gpu();
++
++    void* mp = NULL; D3D12_RANGE rr = {0, (SIZE_T)need};
++    if (FAILED(s_blit_rb->lpVtbl->Map(s_blit_rb, 0, &rr, &mp)) || !mp) return 0;
++    for (u32 y = 0; y < h; y++) {
++        const u8* sp = (const u8*)mp + (u64)y * rowp;
++        u8* dp = guest_dst + (u64)y * pitch;
++        for (u32 x = 0; x < w; x++, sp += 4, dp += 4) {   /* RGBA -> guest A8R8G8B8 bytes (A,R,G,B) */
++            dp[0] = sp[3]; dp[1] = sp[0]; dp[2] = sp[1]; dp[3] = sp[2];
++        }
++    }
++    D3D12_RANGE wr = {0, 0};
++    s_blit_rb->lpVtbl->Unmap(s_blit_rb, 0, &wr);
++    { static int n = 0; if (PS3_LOG_FIRST(n, 6))
++        fprintf(stderr, "[BLITRB] %s 0x%X pitch %u rect %ux%u at %u,%u read back to guest%c",
++                ds >= 0 ? "depth" : "rt", src_off, pitch, w, h, x0, y0, 10); }
++    return 1;
++}
++
+ void rsx_d3d12_backend_present(void)
+ {
+     if (blink_dbg())
+@@ -8642,5 +8850,6 @@ int rsx_d3d12_backend_init(u32 w, u32 h, const char* t)
+ void rsx_d3d12_backend_shutdown(void) {}
+ int rsx_d3d12_backend_pump_messages(void) { return 0; }
+ void rsx_d3d12_backend_present(void) {}
++int rsx_d3d12_sync_blit_source(u32 a, u32 b, u32 c, u32 d, u8* e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+ 
+ #endif /* _WIN32 */
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index c95f3cbe..5b0a37f3 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -593,6 +593,56 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
+     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+ }
+ 
++/* Per-thread GETLLAR counters for the scheduler event trace (SPURS_EVT_TRACE): all polls,
++ * polls that re-read an unchanged line, and 1 ms parks of the blocking wait. */
++SPU_THREAD_LOCAL unsigned long long g_spu_llar_total = 0, g_spu_llar_same = 0, g_spu_llar_parks = 0;
++
++/* A GETLLAR re-issued on a line that has not changed is an SPU spin-wait (a
++ * persistent SPURS task polling for work). Spinning burns a whole host core per
++ * waiting SPU and competes with the threads doing real work. After a long run of
++ * identical polls, park on the coherence watch for that line instead: a PPU/SPU
++ * store to it (the thing being waited for) wakes the thread at once, and a 1 ms
++ * timeout keeps anything that is not a store to the line (a mailbox, a signal)
++ * from being delayed more than that. The GETLLAR then completes exactly as
++ * before, so the SPU sees the same data it would have seen by spinning.
++ * SPU_LLAR_BLOCK=0 disables; SPU_LLAR_BLOCK_AFTER=<polls> (default 3000). */
++#if defined(_WIN32)
++struct llar_blk {
++    CONDITION_VARIABLE cv;
++    SRWLOCK lk;
++    volatile LONG hit;
++    int init;
++    spu_coh_watch w;
++};
++static void llar_blk_wake(void* opaque)
++{
++    struct llar_blk* b = (struct llar_blk*)opaque;
++    AcquireSRWLockExclusive(&b->lk);
++    b->hit = 1;
++    WakeConditionVariable(&b->cv);
++    ReleaseSRWLockExclusive(&b->lk);
++}
++static void spu_llar_block_wait(uint32_t ea, const uint8_t* mem, const uint8_t* snap)
++{
++    static SPU_THREAD_LOCAL struct llar_blk b;
++    if (!b.init) { InitializeConditionVariable(&b.cv); InitializeSRWLock(&b.lk); b.init = 1; }
++    b.hit = 0;
++    spu_lockline_lock();
++    spu_coh_watch_add(&b.w, ea, llar_blk_wake, &b);
++    spu_lockline_unlock();
++    if (memcmp(mem, snap, MFC_ATOMIC_LINE) == 0) {    /* nothing landed since our read */
++        AcquireSRWLockExclusive(&b.lk);
++        if (!b.hit) SleepConditionVariableSRW(&b.cv, &b.lk, 1, 0);
++        ReleaseSRWLockExclusive(&b.lk);
++    }
++    spu_lockline_lock();
++    spu_coh_watch_remove(&b.w);
++    spu_lockline_unlock();
++}
++#else
++static void spu_llar_block_wait(uint32_t ea, const uint8_t* mem, const uint8_t* snap) { (void)ea; (void)mem; (void)snap; }
++#endif
++
+ /* ===========================================================================
+  * Atomic reservation (GETLLAR / PUTLLC / PUTLLUC) -- real lock-line semantics
+  *
+@@ -802,6 +852,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * same instant. Copying the snapshot from `ls` restores that property,
+          * and a store that lands after the read now leaves BOTH stale -- which
+          * is what makes the lost-reservation event fire. */
++        const int llar_same = ctx->resv_valid && ctx->resv_ea == ea &&
++                              memcmp(ctx->resv_line, mem, MFC_ATOMIC_LINE) == 0;
++        g_spu_llar_total++; g_spu_llar_same += llar_same;
+         memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
+         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
+          * single atomic 128-byte read, so the reserved data and the reservation
+@@ -825,10 +878,15 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * once per line with the line's head, so the stuck word is visible
+          * without a per-function probe. */
+         unsigned long getllar_retries = 0;
++        int llar_block_now = 0;
+         { static SPU_THREAD_LOCAL uint32_t t_ea; static SPU_THREAD_LOCAL unsigned long t_n;
+           if (ea != t_ea) { t_ea = ea; t_n = 0; }
+           else ++t_n;
+           getllar_retries = t_n;
++          { static int blk_en = -1; static unsigned long blk_after = 3000;
++            if (blk_en < 0) { const char* e = getenv("SPU_LLAR_BLOCK"); blk_en = e ? atoi(e) : 1;
++                              const char* a = getenv("SPU_LLAR_BLOCK_AFTER"); if (a) blk_after = strtoul(a, NULL, 10); }
++            if (blk_en && llar_same && t_n >= blk_after) llar_block_now = 1; }
+           if (t_n == 4000000) {
+               const uint8_t* m = vm_base + ea;
+               fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
+@@ -840,6 +898,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+         /* Schedule other host threads only after releasing the reservation lock. */
+ #if defined(_WIN32)
+         if (getllar_retries && (getllar_retries & 0x1Fu) == 0) YieldProcessor();
++        if (llar_block_now) { g_spu_llar_parks++; spu_llar_block_wait(ea, mem, ctx->resv_line); }
+         if (getllar_retries > 500 && (getllar_retries & 0x3FFu) == 0) Sleep(0);
+ #elif defined(__x86_64__) || defined(__i386__)
+         if (getllar_retries && (getllar_retries & 0x1Fu) == 0) __builtin_ia32_pause();
