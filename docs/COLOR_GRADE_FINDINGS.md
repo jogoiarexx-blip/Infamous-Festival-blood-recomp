@@ -32,3 +32,24 @@ u6 `0x00E3C000` 320×180, u7 LUT `0x0CD85000` (memória do guest, não é alvo d
 Isolar qual passada de luz (draws com blend aditivo sobre `011C0000`) satura R, e por que `E3C000` 320×180
 chega amarelo/verde. O erro do endereço do programa (anel de ucode reutiliza o mesmo `fp_addr`) exige
 `FP_TEX_FP` igual ao endereço da execução; usar `[GRADEBIND] fp=` para descobri-lo.
+
+## Atualização — primeira divergência encontrada e corrigida (patch 0038)
+
+Captura (`RSX_CAP`) e cortes de ops mostraram a cadeia de bloom: `op231` reduz a cena `011C0000` (escura, correta) a uma
+faixa 1280×180; `op232` reduz para `E3C000` 320×180; **`op240` amostra `0x003B0000` como fonte do bloom**. Esse endereço é
+o buffer de exibição que o jogo está compondo neste quadro, mas existia também uma superfície offscreen "scratch"
+(patch 0035, máscara parcial só em G) com o mesmo endereço, de quadros em que o buffer era o parceiro do exibido.
+`off_rt_find_view` achava o scratch (só G) antes da cópia do quadro, então o bloom saía verde (≈6,225,0) e a passada final
+saturava G.
+
+Correção: a leitura de um buffer de exibição de tamanho da tela, igual ao último que recebeu escrita completa neste quadro,
+usa a cópia do quadro (`DISPLAY_READ_FRAME=0` desliga). Mesma cena, 115 s:
+
+| | média RGB |
+|---|---|
+| antes | ≈ 138 / 253 / 0 (saturado) |
+| depois | ≈ 18 / 18 / 0,1 (escuro, estrutura correta: rostos, cabelo, vela) |
+
+Resta: o B sai ≈0. A LUT (`0xAA93`, saída = bytes 0,1,2 do texel, alfa 255) produz B ≤ 32/255; nenhuma permutação
+testada (3,0,2 / 0,3,1 / 3,0,1 / 1,3,2) dá imagem natural, então o B baixo parece vir da própria LUT desse quadro
+(grade de duas faixas) ou de outra entrada ainda não comparada com o RPCS3. PARCIAL — não validado contra o RPCS3 na mesma cena.
