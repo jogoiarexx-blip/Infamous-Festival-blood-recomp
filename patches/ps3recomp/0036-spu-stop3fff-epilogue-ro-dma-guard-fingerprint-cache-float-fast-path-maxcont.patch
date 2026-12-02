@@ -1,0 +1,182 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 7a99f07..3ff040b 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2061,6 +2061,29 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 if (!vm_read8(ea + wkl_info_off(wid) + 0x18 + sn))
+                     continue; /* priority zero makes this physical lane ineligible */
+                 u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, si->is2);
++                /* Experiment: SPURS_FORCE_MAXCONT="wid:count[,wid:count]" lets a
++                 * workload that the game capped at one SPU use more host
++                 * threads. Only raises the admission limit; the guest-visible
++                 * contention byte is untouched. */
++                if (maxcont) {
++                    static int s_fm_init; static u32 s_fm[32];
++                    if (!s_fm_init) {
++                        s_fm_init = 1;
++                        /* Default: let the Wws_Job workloads the game capped at one
++                         * SPU (EdgeGeom=1, SpuLight=2, Render Main=3, Reflection=4,
++                         * Shadow=5/7) overlap. Measured 7-8 -> ~30 fps. Set the
++                         * variable to "0:0" to restore the game's own caps. */
++                        const char* e = getenv("SPURS_FORCE_MAXCONT");
++                        if (!e) e = "1:3,2:4,3:2,4:2,5:2,7:2";
++                        while (e && *e) {
++                            unsigned w = 0, c = 0; int n = 0;
++                            if (sscanf(e, "%u:%u%n", &w, &c, &n) >= 2 && w < 32) s_fm[w] = c;
++                            else break;
++                            e += n; if (*e == ',') e++;
++                        }
++                    }
++                    if (wid < 32 && s_fm[wid] > maxcont) maxcont = s_fm[wid];
++                }
+                 if (!maxcont || si->active[wid] >= maxcont) continue;
+                 WklPm* pm = spurs_resolve_pm(wid);
+                 if (!pm) continue;
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index e7fca87..54bc08b 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -48,6 +48,7 @@
+ #include <unistd.h>
+ #endif
+ extern "C" uint32_t ppu_prof_resolve_host(void* ra);
++extern "C" { uint32_t g_ps3_ro_lo = 0, g_ps3_ro_hi = 0; }   /* main ELF code segment: DMA/host writes there are invalid */
+ 
+ /* Resolve the GUEST function on the host stack (closest lifted entry below
+  * each frame) -- the same trick the [BLOCK] profiler uses. */
+@@ -3672,6 +3673,8 @@ extern "C" uint32_t ppu_load_elf(const char* path)
+         if (p_memsz > p_filesz)
+             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
+         g_ppu_image_ranges.push_back({p_vaddr, p_vaddr + (p_memsz > p_filesz ? p_memsz : p_filesz)});
++        { uint32_t pf = be32(ph + 4);   /* PF_X without PF_W: read-only code + jump tables */
++          if ((pf & 1u) && !(pf & 2u) && !g_ps3_ro_hi) { g_ps3_ro_lo = (uint32_t)p_vaddr; g_ps3_ro_hi = (uint32_t)(p_vaddr + p_memsz); } }
+         loaded++;
+     }
+     free(file);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 8c4ccaa..3bc78d8 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -143,6 +143,7 @@ static inline int mfc_is_get(uint32_t cmd)
+     return (cmd & 0x40) != 0; /* GET family has bit 6 set */
+ }
+ 
++extern uint32_t g_ps3_ro_lo, g_ps3_ro_hi;
+ static inline int mfc_is_put(uint32_t cmd)
+ {
+     return (cmd & 0x20) != 0 && !mfc_is_get(cmd);
+@@ -265,7 +266,12 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+           int malformed = (size == 0) || (size > 0x4000)
+                        || (size >= 16 && (size & 15))
+                        || (((lsa ^ (uint32_t)ea) & 15) != 0)
+-                       || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
++                       || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u)
++                       /* ...and one into the title's read-only code segment (instructions and the
++                        * jump tables inside it): the MFC faults there on hardware. A video decoder
++                        * whose frame buffer pointer was still zero filled 0x10000..0xE1000 with
++                        * black and turned a jump table into 0x10101010. */
++                       || (mfc_is_put(cmd) && g_ps3_ro_hi && (uint32_t)ea < g_ps3_ro_hi && (uint32_t)ea + size > g_ps3_ro_lo);
+           if (malformed) {
+               static int _n = 0;
+               if (PS3_LOG_FIRST(_n, 8))
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 49bc2b9..b028d0d 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -538,6 +538,38 @@ typedef void (*spu_drain_fn)(spu_context*);
+ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
+ 
+ 
++/* The lifter ends a function at `stop` and emits `spu_stop(); return;`.
++ * Image 1 has one `stop 0x3FFF`, at LS 0x3104, and the next three words are
++ * the epilogue the lifter dropped:
++ *   lqd $r0, 0x30($r1) / ai $r1, $r1, 32 / bi $r0
++ * The C return leaves pc on the stop. The caller's drain then treats that
++ * as an unlifted branch, longjmps, and the dispatcher halts the job
++ * ("synthesised stop"). Run the epilogue here and unwind into the C caller.
++ * Returns 1 when the four words match and the lifted stop already ran. */
++static int spu_resume_cut_stop_epilogue(spu_context* ctx)
++{
++    uint32_t p0 = (uint32_t)ctx->pc & SPU_LS_MASK;
++    if (ctx->status != SPU_STATUS_STOPPED_BY_STOP || ctx->stop_code != 0x3FFFu)
++        return 0;
++    if (p0 + 15u >= SPU_LS_SIZE) return 0;
++    const uint8_t* b = ctx->ls + p0;
++    uint32_t w0 = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
++    uint32_t w1 = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7];
++    uint32_t w2 = ((uint32_t)b[8] << 24) | ((uint32_t)b[9] << 16) | ((uint32_t)b[10] << 8) | b[11];
++    uint32_t w3 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | b[15];
++    if (w0 != 0x00003FFFu || w1 != 0x3400C080u || w2 != 0x1C080081u || w3 != 0x35000000u)
++        return 0;
++    ctx->gpr[0] = spu_ls_read128(ctx, ctx->gpr[1]._u32[0] + 0x30u);
++    for (int i = 0; i < 4; i++) ctx->gpr[1]._u32[i] += 32u;
++    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++    ctx->status = SPU_STATUS_RUNNING;
++    { static int _n = 0;
++      if (PS3_LOG_FIRST(_n, 4))
++          fprintf(stderr, "[spu] img=%d stop 0x3FFF at LS 0x%05X resumed epilogue -> 0x%05X\n",
++                  ctx->image_id, p0, (unsigned)ctx->pc); }
++    return 1;
++}
++
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ {
+     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
+@@ -618,6 +650,14 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+                 *tramp = spu_indirect_branch;
+                 continue;
+             }
++            if (spu_resume_cut_stop_epilogue(ctx)) {
++                if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
++                    SPU_DRAIN_POP_IRQ();
++                    return;
++                }
++                *tramp = spu_indirect_branch;
++                continue;
++            }
+         }
+         {
+             extern void spu_restart_dispatch(spu_context*);
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 0602ff8..64c30f9 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1044,9 +1044,13 @@ SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__NV_FMA(a, b,
+ SPU__X8_INLINE __m128i spu__x8_bexp(__m128i x) { return _mm_srli_epi32(_mm_slli_epi32(x, 1), 24); }
+ SPU__X8_INLINE __m128i spu__x8_zero(__m128i x) { return _mm_cmpeq_epi32(_mm_slli_epi32(x, 1), _mm_setzero_si128()); }
+ SPU__X8_INLINE __m128i spu__x8_plain0(__m128i x) {          /* biased exponent 1..254, or +-0 */
+-    const __m128i e = spu__x8_bexp(x);
+-    return _mm_or_si128(_mm_and_si128(_mm_cmpgt_epi32(e, _mm_setzero_si128()), _mm_cmpgt_epi32(_mm_set1_epi32(255), e)),
+-                        spu__x8_zero(x));
++    /* One unsigned span: abs in [0x00800000, 0x7F7FFFFF], or a true zero.
++     * A denormal bit pattern and an exponent of 255 stay off the native path.
++     * 0x7EFFFFFF is 0x7F7FFFFF - 0x00800000. */
++    const __m128i abs = _mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF));
++    const __m128i span = _mm_sub_epi32(abs, _mm_set1_epi32(0x00800000));
++    const __m128i in = _mm_cmpeq_epi32(_mm_min_epu32(span, _mm_set1_epi32(0x7EFFFFFF)), span);
++    return _mm_or_si128(in, _mm_cmpeq_epi32(abs, _mm_setzero_si128()));
+ }
+ SPU__X8_INLINE __m256d spu__x8_wide(__m128i x) { return _mm256_cvtps_pd(_mm_castsi128_ps(x)); }
+ /* the low 32 bits of each 64-bit lane: a 64-bit mask narrowed to 32-bit lanes */
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index ecb3ac8..50e8a50 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -287,6 +287,17 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
+ #define FP_LOCK()   pthread_mutex_lock(&s_fp_lock)
+ #define FP_UNLOCK() pthread_mutex_unlock(&s_fp_lock)
+ #endif
++    /* Fast path: identical pointer and size already cached (very common for static/resident job binaries) */
++    FP_LOCK();
++    for (unsigned i = 0; i < SLOTS; ++i) {
++        if (s_fp[i].image == image && s_fp[i].n == n) {
++            const uint64_t fp = s_fp[i].fp;
++            FP_UNLOCK();
++            return fp;
++        }
++    }
++    FP_UNLOCK();
++
+     const uint64_t content = spu_workload_content_hash(image, n);
+     FP_LOCK();
+     for (unsigned i = 0; i < SLOTS; ++i)

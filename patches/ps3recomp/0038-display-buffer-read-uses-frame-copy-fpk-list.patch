@@ -1,0 +1,75 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 6649883..ede7396 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -2822,7 +2822,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, const u8* uco
+       } }
+     { const char* sh = getenv("FP_SHOW");
+       const char* only = getenv("FP_TEX_FP");
+-      if (sh && (!only || (u32)strtoul(only, NULL, 16) == fp_addr)) {
++      /* A value of four hex digits or fewer matches the low 16 bits only: the
++       * program ring reuses a ucode slot at a different base from run to run. */
++      u32 onlyv = only ? (u32)strtoul(only, NULL, 16) : 0;
++      if (sh && (!only || (onlyv <= 0xFFFFu ? (onlyv == (fp_addr & 0xFFFFu)) : (onlyv == fp_addr)))) {
+           char* rp = strstr(hlsl, "_po.c0 = ");
+           if (rp) { char* semi = strchr(rp, ';');
+             if (semi) {
+@@ -3898,9 +3901,11 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+              * outside to geometry that never rasterised. */
+             /* FPK_LOW=<hex>: log the constants of every program whose address ends in
+              * these 16 bits (fragment programs sit in a ring, so the high half moves). */
+-            { static int fl = -2; static u32 flv = 0; static int fln = 0;
+-              if (fl == -2) { const char* e = getenv("FPK_LOW"); fl = e ? 1 : 0; flv = e ? (u32)strtoul(e, NULL, 16) : 0; }
+-              if (fl == 1 && (dr->fp_addr & 0xFFFFu) == flv && fln < 6) { fln++;
++            { static int fl = -2; static u32 flvs[8]; static int flc = 0; static int fln = 0;
++              if (fl == -2) { const char* e = getenv("FPK_LOW"); fl = e ? 1 : 0;
++                  while (e && *e && flc < 8) { char* en; flvs[flc++] = (u32)strtoul(e, &en, 16); if (en == e) { flc--; break; } e = (*en == ',') ? en + 1 : NULL; } }
++              int flhit = 0; for (int _i = 0; _i < flc; _i++) if ((dr->fp_addr & 0xFFFFu) == flvs[_i]) flhit = 1;
++              if (fl == 1 && flhit && fln < 40) { fln++;
+                   fprintf(stderr, "[FPKLOW] fp=0x%08X k0=(%g %g %g %g) k1=(%g %g %g %g) size=%u%c",
+                           dr->fp_addr, ts[20], ts[21], ts[22], ts[23], ts[24], ts[25], ts[26], ts[27],
+                           (unsigned)dr->fp_ucode_size, 10); } }
+@@ -4039,6 +4044,10 @@ static void rec_zeta(D3D12DrawRecord* dr)
+  * offset is the same buffer (surface and texture registers share the offset
+  * space; location bits differ but one title doesn't alias local vs main at
+  * one offset), which sidesteps guessing the surface's context DMA location. */
++/* The display buffer the guest is currently composing the presented frame into
++ * (the last one a full-mask draw went to). A texture read of that offset is the
++ * frame so far, not the partial-mask scratch surface that may share the address. */
++static u32 s_full_disp_off = 0xFFFFFFFFu;
+ static u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
+ {
+     extern int cellGcmOffsetIsDisplay(u32 offset);
+@@ -4093,7 +4102,7 @@ static u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
+                         raw, cm, 10);
+         }
+     }
+-    if (cellGcmOffsetIsDisplay(raw) && !disp_scratch) return 0;
++    if (cellGcmOffsetIsDisplay(raw) && !disp_scratch) { s_full_disp_off = raw; return 0; }
+     /* RT_DISPLAY_BY_SIZE=1: also treat a single-target surface whose clip
+      * exactly matches the display resolution as the backbuffer.
+      *
+@@ -5542,6 +5551,23 @@ static void render_frame(void)
+                     }
+                 }
+             }
++            /* DISPLAY_READ_FRAME=0 turns this off. A display-sized read of the buffer
++             * being composed this frame sees the frame so far (screen copy), even if a
++             * scratch surface of the same address exists from the frames where that
++             * buffer was the partner of the scanned-out one. */
++            if (dr->tex[_u].set && rt >= 0 && s_screen_copy && dr->tex[_u].raw == s_full_disp_off &&
++                dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
++                static int en = -1;
++                if (en < 0) { const char* e = getenv("DISPLAY_READ_FRAME"); en = e ? atoi(e) : 1; }
++                if (en) {
++                    static int _n = 0; if (PS3_LOG_FIRST(_n, 3))
++                        fprintf(stderr, "[DISPREAD] unit %d fp=0x%X reads composing display buffer 0x%X: frame copy%c",
++                                _u, dr->fp_addr, dr->tex[_u].raw, 10);
++                    srv_write(wslot, s_screen_copy, DXGI_FORMAT_R8G8B8A8_UNORM,
++                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
++                    continue;
++                }
++            }
+             if (dr->tex[_u].set) {
+                 if (rt >= 0) {
+                     dr->tex_rt[_u] = rt;
