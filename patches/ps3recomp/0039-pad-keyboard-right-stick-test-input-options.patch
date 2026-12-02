@@ -1,0 +1,79 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 5f8a2fa..d00766a 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -237,6 +237,10 @@ static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0;
+ #define PADKEY_2 '2'
+ #define PADKEY_RETURN VK_RETURN
+ #define PADKEY_TAB VK_TAB
++#define PADKEY_I 'I'
++#define PADKEY_J 'J'
++#define PADKEY_K 'K'
++#define PADKEY_L 'L'
+ #elif defined(__APPLE__) && !defined(PS3RECOMP_PAD_KEYBOARD_SDL)
+ /* macOS: virtual key codes (Carbon HIToolbox/Events.h kVK_*), polled with CGEventSourceKeyState,
+  * which needs no event tap and no window. "Focused" is NSApplication.isActive of this process,
+@@ -273,6 +277,10 @@ static int pad_key_down(int key)
+ #define PADKEY_2 19
+ #define PADKEY_RETURN 36
+ #define PADKEY_TAB 48
++#define PADKEY_I 34
++#define PADKEY_J 38
++#define PADKEY_K 40
++#define PADKEY_L 37
+ #elif PAD_BACKEND_SDL2
+ /* Everywhere else the keyboard is SDL's: scancodes are physical keys, like the macOS codes above. The state is kept
+  * current by whoever pumps SDL's events (the window of the RSX backend); without a video subsystem nothing is ever
+@@ -299,6 +307,10 @@ static int pad_key_down(int key)
+ #define PADKEY_2 SDL_SCANCODE_2
+ #define PADKEY_RETURN SDL_SCANCODE_RETURN
+ #define PADKEY_TAB SDL_SCANCODE_TAB
++#define PADKEY_I SDL_SCANCODE_I
++#define PADKEY_J SDL_SCANCODE_J
++#define PADKEY_K SDL_SCANCODE_K
++#define PADKEY_L SDL_SCANCODE_L
+ #endif
+ 
+ static void pad_poll_keyboard(void)
+@@ -338,7 +350,11 @@ static void pad_poll_keyboard(void)
+                          (btns & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
+     hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
+                          (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
+-    hs->analog_rx = hs->analog_ry = 128;
++    /* Right stick (camera, and the inFAMOUS tutorial prompts "use the right stick to
++     * look up/left"): I = up, K = down, J = left, L = right. Without it a keyboard
++     * player can never get past those prompts. */
++    hs->analog_rx = (u8)(pad_key_down(PADKEY_J) ? 0 : pad_key_down(PADKEY_L) ? 255 : 128);
++    hs->analog_ry = (u8)(pad_key_down(PADKEY_I) ? 0 : pad_key_down(PADKEY_K) ? 255 : 128);
+     hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
+     hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
+ 
+@@ -977,6 +993,11 @@ skip_inject: ;
+      * human at the pad. Env-gated test scaffolding, off by default. */
+     { static int s_ap = -1; static unsigned s_apn = 0;
+       if (s_ap < 0) s_ap = getenv("PAD_AUTOPRESS") ? 1 : 0;
++      /* PAD_AUTOPRESS_UNTIL=<seconds>: stop pulsing after that many wall-clock
++       * seconds, so START does not open the pause menu once gameplay is reached. */
++      static double s_ap_until = -2.0; static unsigned long long s_ap_t0 = 0;
++      if (s_ap_until < -1.0) { const char* eu = getenv("PAD_AUTOPRESS_UNTIL"); s_ap_until = eu ? atof(eu) : -1.0; s_ap_t0 = GetTickCount64(); }
++      if (s_ap && s_ap_until >= 0.0 && (double)(GetTickCount64() - s_ap_t0) / 1000.0 >= s_ap_until) s_ap = 0;
+       if (s_ap && port_no == 0) {
+           unsigned ph = s_apn++ % 240;
+           if (ph < 12)
+@@ -1112,9 +1133,15 @@ skip_inject: ;
+                 {128,128,128,  0}, {128,128,128,255},
+                 {128,128,  0,128}, {128,128,255,128},
+             };
++            /* PAD_SWEEP_FROM=<seconds>: leave the sticks centred until then, so the
++             * menus before gameplay are not driven by the sweep. */
++            static double from = -1.0;
++            if (from < 0.0) { const char* ef = getenv("PAD_SWEEP_FROM"); from = ef ? atof(ef) : 0.0; }
+             if (!t0) t0 = clock();
+             long el = (long)((double)(clock() - t0) / (double)CLOCKS_PER_SEC);
+-            int k = (int)((el / (sw > 0 ? sw : 1)) % 9);
++            if ((double)el < from) el = 0; else el -= (long)from;
++            int k = ((double)((long)((double)(clock() - t0) / (double)CLOCKS_PER_SEC)) < from) ? 0
++                  : (int)((el / (sw > 0 ? sw : 1)) % 9);
+             hs->analog_lx = steps[k][0]; hs->analog_ly = steps[k][1];
+             hs->analog_rx = steps[k][2]; hs->analog_ry = steps[k][3];
+             hs->connected = 1;
