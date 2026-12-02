@@ -53,3 +53,24 @@ usa a cópia do quadro (`DISPLAY_READ_FRAME=0` desliga). Mesma cena, 115 s:
 Resta: o B sai ≈0. A LUT (`0xAA93`, saída = bytes 0,1,2 do texel, alfa 255) produz B ≤ 32/255; nenhuma permutação
 testada (3,0,2 / 0,3,1 / 3,0,1 / 1,3,2) dá imagem natural, então o B baixo parece vir da própria LUT desse quadro
 (grade de duas faixas) ou de outra entrada ainda não comparada com o RPCS3. PARCIAL — não validado contra o RPCS3 na mesma cena.
+
+## Atualização — o azul era um volume 3D (patch 0040)
+
+`TEXDIM_DBG=1` mostrou que a "LUT 32×32" do `t7` (`0x0CD85000`) tem `dim=3`, `depth=32` (CONTROL3 = `0x02000080`):
+é um **volume de cor 32×32×32**, não uma imagem. O decompilador emite `Sample(..., r0.xy)` (2D) e o backend lia só a
+primeira fatia (azul de entrada = 0), por isso o B de saída era ≈0 e nenhuma permutação de canais ajudava. A LUT de
+`0x0A001000` (unidade 2 de outro programa) é igual.
+
+Correção: unidades `dim=3` com `depth ≤ 64` e fatias quadradas sobem como uma imagem 2D alta (`w × (h·depth)`, as fatias
+já são contíguas na memória linear) e o HLSL das unidades afetadas passa a chamar `rsx_vol()`, que usa a coordenada
+`.xyz` e interpola linearmente entre duas fatias. `RSX_VOLUME_TEX=0` desliga.
+
+Mesma cena do bar, 115 s:
+
+| | média RGB |
+|---|---|
+| antes (2D, 1ª fatia) | ≈ 18 / 18 / 0,1 (oliva) |
+| depois (volume) | ≈ 18 / 18 / 16 (pele neutra/fria, cabelo castanho, vela laranja) |
+
+Estado: CONFIRMADO visualmente em 1 corrida; PARCIAL contra o RPCS3 (não comparado na mesma cena). Dois programas com unidade
+de volume (`F2EBB81`, `A4E782`) não amostram essa unidade no padrão reescrito (0 chamadas) e ficaram como estavam.
